@@ -13,6 +13,12 @@ import { batchItem, dictionary } from './schema.js';
 import type { BatchItem } from './schema.js';
 import { asLines, enforceDistinct, fileJson, fileRows } from './documents.js';
 import type { FileRows } from './documents.js';
+import { extractWeightCase } from '../weight/extract.js';
+import { buildDeltas, evaluateExtraction, summarizeBatch } from '../weight/verify.js';
+import { supplementToRecord, weightSupplement } from './weight-schema.js';
+import type { WeightSupplementInput } from './weight-schema.js';
+import { digest, fingerprintDictionary } from '../casebook/audit.js';
+import type { CaseWeightReport, WeightDelta } from '../weight/model.js';
 
 interface AuditedInput {
   dictionaryRevision: string;
@@ -147,4 +153,79 @@ export async function explainBatch(path: string, dictionaryPath: string, caseId:
   }
   const packet = collectPacket(report,input.value);
   return JSON.stringify(claim ? readPacket(packet,claim,10) : packet,null,2) + '\n';
+}
+
+/**
+ * 可重复办理的净重核对：从商品页与鉴定文字识别总重/净重/附件及计入关系，
+ * 在共享变量的区间约束下求联合包络、证据路径与缺失关系；
+ * 可选 --measurements 补录新的附件或裸石量测，输出基线到补测后的可复查变化。
+ */
+export async function netWeightBatch(
+  path: string,
+  dictionaryPath: string,
+  measurementsPath?: string,
+  caseFilter?: string
+): Promise<string> {
+  const dictData = dictionary(await fileJson(dictionaryPath));
+  const dictionaryDigest = fingerprintDictionary(dictData);
+  const inputRows = enforceDistinct(await fileRows(path, batchItem), (item) => item.caseId);
+  const items = noInputErrors(inputRows, '净重核对件');
+  const selected = caseFilter ? items.filter((item) => item.caseId === caseFilter) : items;
+  if (caseFilter && selected.length === 0) {
+    throw new Error('核对件不在提交范围：' + caseFilter);
+  }
+
+  let supplements: WeightSupplementInput[] = [];
+  let measurementsMeta: { digest: string; rows: number } | undefined;
+  if (measurementsPath) {
+    const rows = enforceDistinct(
+      await fileRows(measurementsPath, weightSupplement), (row) => row.id);
+    supplements = noInputErrors(rows, '补测量测');
+    const unknown = supplements.find((row) => !items.some((item) => item.caseId === row.caseId));
+    if (unknown) {
+      throw new Error('补测指向不在提交范围的件：' + unknown.caseId + '（补测编号 ' + unknown.id + '）');
+    }
+    const fingerprintSource = supplements.map((row) => [
+      row.caseId, row.id, row.object ?? '', row.parts ?? [], row.value ?? null,
+      row.range ?? null, row.operator ?? '', row.boundValue ?? null, row.unit ?? ''
+    ]);
+    measurementsMeta = { digest: digest(JSON.stringify(fingerprintSource)), rows: supplements.length };
+  }
+
+  const cases: CaseWeightReport[] = [];
+  const deltas: WeightDelta[] = [];
+  for (const item of selected) {
+    const extraction = extractWeightCase({
+      listing: item.listing,
+      certificate: item.certificate,
+      listingVersion: item.listingVersion,
+      certificateVersion: item.certificateVersion
+    });
+    const meta = {
+      caseId: item.caseId,
+      listingVersion: item.listingVersion,
+      certificateVersion: item.certificateVersion,
+      listingDigest: digest(item.listing),
+      certificateDigest: digest(item.certificate),
+      dictionaryRevision: dictData.revision,
+      dictionaryDigest
+    };
+    const base = evaluateExtraction(extraction, meta);
+    const rowsForCase = supplements.filter((row) => row.caseId === item.caseId);
+    if (rowsForCase.length === 0) {
+      cases.push(base);
+      continue;
+    }
+    const extra = rowsForCase.map(supplementToRecord);
+    const after = evaluateExtraction(extraction, {
+      ...meta,
+      measurementsDigest: measurementsMeta?.digest,
+      measurementsRows: measurementsMeta?.rows
+    }, extra);
+    deltas.push(...buildDeltas(base, after, extra.map((record) => record.id)));
+    cases.push(after);
+  }
+
+  const batch = summarizeBatch(cases, deltas, dictData.revision, dictionaryDigest, measurementsMeta);
+  return JSON.stringify(batch, null, 2) + '\n';
 }

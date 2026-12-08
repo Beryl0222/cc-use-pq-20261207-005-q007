@@ -1,6 +1,6 @@
 import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { auditBatch, coverageBatch, evaluateBatch, explainBatch, queueBatch, regressionBatch, reviewBatch, searchBatch } from './io/workbench.js';
+import { auditBatch, coverageBatch, evaluateBatch, explainBatch, netWeightBatch, queueBatch, regressionBatch, reviewBatch, searchBatch } from './io/workbench.js';
 import { writeAtomic } from './io/documents.js';
 
 interface Arguments {
@@ -11,6 +11,7 @@ interface Arguments {
   labels?: string;
   reviews?: string;
   previous?: string;
+  measurements?: string;
   query?: string;
   claim?: string;
   side?: 'listing' | 'certificate';
@@ -27,7 +28,8 @@ function parse(argv: string[]): Arguments | undefined {
     allowPositionals: true,
     options: {
       dictionary: { type: 'string' }, input: { type: 'string' }, output: { type: 'string' },
-      labels: { type: 'string' }, previous: { type: 'string' }, reviews: { type: 'string' }, query: { type: 'string' },
+      labels: { type: 'string' }, previous: { type: 'string' }, reviews: { type: 'string' },
+      measurements: { type: 'string' }, query: { type: 'string' },
       case: { type: 'string' }, claim: { type: 'string' }, side: { type: 'string' }, limit: { type: 'string' }
     }
   });
@@ -48,7 +50,8 @@ function parse(argv: string[]): Arguments | undefined {
     regression: { accept: ['previous'], require: ['previous'] },
     evaluate: { accept: ['labels'], require: ['labels'] },
     review: { accept: ['reviews'], require: ['reviews'] },
-    search: { accept: ['query','case','side','limit'], require: ['query'] }
+    search: { accept: ['query','case','side','limit'], require: ['query'] },
+    netweight: { accept: ['measurements','case'], require: [] }
   };
   const policy = Object.hasOwn(allowed, command) ? allowed[command] : undefined;
   if (!policy || [...extra].some((key) => !policy.accept.includes(key)) ||
@@ -64,7 +67,8 @@ function parse(argv: string[]): Arguments | undefined {
   }
   return {
     command, dictionary: options.dictionary, input: options.input, output: options.output,
-    labels: options.labels, reviews: options.reviews, previous: options.previous, side, query: options.query,
+    labels: options.labels, reviews: options.reviews, previous: options.previous,
+    measurements: options.measurements, side, query: options.query,
     caseId: options.case, claim: options.claim, limit: Number(options.limit ?? '10')
   };
 }
@@ -80,6 +84,7 @@ function help(): string {
     'search      使用 --query 查询原文片段，可限定 --case 和 --side',
     'evaluate    使用 --labels 对照绑定文档版本的人工标注',
     'review      使用 --reviews 按机器报告版本复核声明',
+    'netweight   核对主石净重是否受总重/附件测量关系支持，可用 --measurements 补录量测并查看结论变化',
     '提供 --output 时原子写出，否则输出到标准输出'
   ].join('\n') + '\n';
 }
@@ -103,6 +108,8 @@ async function execute(args: Arguments): Promise<string> {
       return reviewBatch(args.input,args.dictionary,args.reviews!);
     case 'evaluate':
       return evaluateBatch(args.input,args.dictionary,args.labels!);
+    case 'netweight':
+      return netWeightBatch(args.input,args.dictionary!,args.measurements,args.caseId);
     default:
       throw new Error('未知操作');
   }
@@ -117,7 +124,7 @@ export async function main(argv: string[], print: (value: string) => void = (val
   const result = await execute(args);
   if (args.output) {
     await writeAtomic(args.output,result,[args.input,args.dictionary,
-      ...[args.labels,args.reviews,args.previous].filter((value): value is string => value !== undefined)]);
+      ...[args.labels,args.reviews,args.previous,args.measurements].filter((value): value is string => value !== undefined)]);
   } else {
     print(result);
   }
